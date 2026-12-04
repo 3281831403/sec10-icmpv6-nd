@@ -9,12 +9,13 @@ Wire shape: one type byte, one code byte, a two byte checksum, a fixed body
 whose size depends on the type, then a run of eight octet option records.  An
 option record carries a type byte and a length byte counted in eight octet
 units, so the option area is always a multiple of eight and a length byte of
-zero is meaningless.  Option types are unique and strictly ascending.
+zero is meaningless.  Option types are in non-descending order; only prefix
+information records may repeat.
 
 The checksum is not part of the verdict digest: a retransmission that repairs
 the checksum must keep the same digest.  The hop limit and the source address
-are metadata of the capture, not part of the wire image, so they enter the
-verdict through the link stage and the policy table only.
+are metadata of the capture, not part of the wire image: the hop limit enters
+through the link stage and is also bound into the digest.
 """
 
 from __future__ import annotations
@@ -96,7 +97,7 @@ def _scan(blob):
         code = data[pos]
         units = data[pos + 1]
         end = pos + units * 8
-        if units == 0 or end > len(data) + 8:
+        if units == 0 or end > len(data):
             raise ValueError(ERROR)
         items.append({"code": code, "value": data[pos + 2 : end]})
         pos = end
@@ -110,12 +111,16 @@ def decode_options(blob):
         raise ValueError(ERROR)
     items = _scan(data)
     last = 0
+    seen = set()
     for item in items:
         code = item["code"]
         if code not in OPTIONS.values():
             raise ValueError(ERROR)
         if code < last:
             raise ValueError(ERROR)
+        if code in seen and code != OPTIONS["prefix"]:
+            raise ValueError(ERROR)
+        seen.add(code)
         last = code
     if len(items) > MAX_OPTIONS:
         raise ValueError(ERROR)
@@ -130,9 +135,9 @@ def parse_message(raw):
     kind = data[0]
     if kind not in TYPES:
         raise ValueError(ERROR)
-    if data[1] not in (0, 1):
+    if data[1] != 0:
         raise ValueError(ERROR)
-    if len(data) < FIXED[kind]:
+    if len(data) < 4 + FIXED[kind]:
         raise ValueError(ERROR)
     fixed = data[4 : 4 + FIXED[kind]]
     tail = data[4 + FIXED[kind] :]
@@ -142,12 +147,17 @@ def parse_message(raw):
         "checksum": data[2:4],
         "fixed": fixed,
         "tail": tail,
-        "options": _scan(tail),
+        "options": [],
         "target": None,
         "flags": 0,
         "cur_hop": None,
         "life": None,
     }
+    try:
+        message["options"] = _scan(tail)
+    except ValueError:
+        # A malformed option stream is refused at the options stage.
+        message["options"] = []
     if kind in (135, 136):
         message["target"] = fixed[4:20]
         if kind == 136:
@@ -162,13 +172,17 @@ def parse_message(raw):
 
 
 def validate_target(raw, kind=136):
-    """Return the target address of a solicitation, advertisement or redirect."""
+    """Return the target address of a solicitation, advertisement or redirect.
+
+    The target is a sixteen byte unicast address; an advertisement must not
+    carry the unspecified address.
+    """
     data = bytes(raw)
     if len(data) != 16:
         raise ValueError(ERROR)
     if kind not in (135, 136, 137):
         raise ValueError(ERROR)
-    if data[0] == 0xFE:
+    if data[0] == 0xFF:
         raise ValueError(ERROR)
     if kind == 136 and data == b"\x00" * 16:
         raise ValueError(ERROR)
@@ -184,7 +198,7 @@ def prefix_option(value):
     flags = data[1]
     if length > 128:
         raise ValueError(ERROR)
-    if flags & 0x20:
+    if flags & PREFIX_RESERVED:
         raise ValueError(ERROR)
     valid = int.from_bytes(data[2:6], "big")
     preferred = int.from_bytes(data[6:10], "big")
@@ -196,7 +210,7 @@ def prefix_option(value):
     if flags & PREFIX_AUTONOMOUS:
         if length != 64:
             raise ValueError(ERROR)
-        if prefix[:2] == b"\xfe\x80":
+        if prefix[0] == 0xFE and (prefix[1] & 0xC0) == 0x80:
             raise ValueError(ERROR)
     return {
         "length": length,
@@ -209,14 +223,17 @@ def prefix_option(value):
 
 
 def message_digest(message, hop_limit=MAX_HOP):
-    """Digest over the wire image without the checksum and without padding."""
+    """Digest over the wire image without checksum or padding.
+
+    The checksum is deliberately absent so a retransmission that repairs it
+    keeps the same digest; the capture hop limit is bound into the digest.
+    """
     parsed = message if isinstance(message, dict) else parse_message(message)
-    blob = bytearray([parsed["type"], parsed["code"]])
-    blob.extend(parsed["checksum"])
+    blob = bytearray([parsed["type"], parsed["code"], hop_limit & 0xFF])
     blob.extend(parsed["fixed"])
     for item in parsed["options"]:
         blob.append(item["code"])
-        blob.append((len(item["value"]) + 2) // 8)
+        blob.append((len(item["value"]) + 9) // 8)
         blob.extend(item["value"])
     return hashlib.sha256(bytes(blob)).digest()
 
@@ -259,7 +276,7 @@ def open_guard_session(raw, hop_limit=MAX_HOP, policy=None):
     result["msg_type"] = message["type"]
 
     result["stage"] = "link"
-    if hop_limit > MAX_HOP:
+    if hop_limit != MAX_HOP:
         result["stages"] = stages[:2]
         result["reason"] = "bad_hop_limit"
         return result
@@ -286,7 +303,7 @@ def open_guard_session(raw, hop_limit=MAX_HOP, policy=None):
         if message["type"] == 136:
             if message["flags"] & NA_RESERVED:
                 raise ValueError(ERROR)
-            if not message["flags"] & 0x20000000:
+            if not message["flags"] & NA_SOLICITED:
                 raise ValueError(ERROR)
         if message["type"] == 137:
             destination = message["fixed"][20:36]
@@ -332,7 +349,7 @@ def open_guard_session(raw, hop_limit=MAX_HOP, policy=None):
         return result
 
     if message["type"] == 134:
-        if len(prefixes) > MAX_PREFIXES:
+        if not 1 <= len(prefixes) <= MAX_PREFIXES:
             result["stages"] = stages[:5]
             result["reason"] = "bad_prefix_count"
             return result
